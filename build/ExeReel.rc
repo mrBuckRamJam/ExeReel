@@ -1,0 +1,3 @@
+101 RCDATA "ExeReel_hook32.dll"
+102 RCDATA "ExeReel_hook64.dll"
+103 RCDATA "ExeReel_inject32.exe"

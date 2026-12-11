@@ -1,0 +1,50 @@
+===============================================================================
+  ExeReel v2.0 - Build Instructions (English)
+===============================================================================
+
+CONTENTS OF THIS FOLDER
+-----------------------
+  ExeReel.cpp          - Main 64-bit application (UI, Real-Time & Offline host)
+  ExeReel_hook.cpp     - Offline capture hook DLL source (built for x86 & x64)
+  ExeReel_inject32.cpp - Minimal 32-bit helper for attaching hook32.dll to x86 apps
+  ExeReel_ipc.h        - Shared IPC protocol definitions
+  ExeReel.rc           - Win32 resource script embedding hook DLLs into ExeReel.exe
+  build.bat            - Automated MSVC x86/x64 build script (outputs ..\ExeReel.exe)
+  BUILD_EN.txt         - Build instructions (English)
+  BUILD_IT.txt         - Build instructions (Italian)
+
+
+PREREQUISITES
+-------------
+  - Windows 10 or Windows 11 (64-bit)
+  - Microsoft Visual Studio 2017 / 2019 / 2022 (Community, Pro, Enterprise)
+    OR "Build Tools for Visual Studio" with the "Desktop development with C++"
+    workload (both x86 and x64 MSVC tools) and Windows 10/11 SDK.
+  - No third-party libraries (no FFmpeg, CMake, vcpkg, Detours, etc.) needed.
+
+
+AUTOMATIC BUILD (RECOMMENDED)
+-----------------------------
+Double-click build.bat or run it from Command Prompt / PowerShell:
+
+  cd build
+  build.bat
+
+What build.bat does automatically:
+  1. Locates Visual Studio / Build Tools via vswhere.exe.
+  2. Compiles ExeReel_hook.cpp (x86 -> ExeReel_hook32.dll) and
+     ExeReel_inject32.cpp (x86 -> ExeReel_inject32.exe).
+  3. Compiles ExeReel_hook.cpp (x64 -> ExeReel_hook64.dll).
+  4. Embeds all three binaries into ExeReel.res via rc.exe.
+  5. Compiles ExeReel.cpp (x64) linked with ExeReel.res into ..\ExeReel.exe.
+  6. Deletes all temporary .obj, .dll, .lib, .exp, and .res intermediates so
+     only the single standalone ..\ExeReel.exe remains.
+
+
+SYSTEM LIBRARIES LINKED
+-----------------------
+  mfplat.lib, mfreadwrite.lib, mfuuid.lib  - Windows Media Foundation (H.264/AAC)
+  d3d11.lib, dxgi.lib                      - DXGI Desktop Duplication & D3D11 hook
+  opengl32.lib                             - OpenGL backbuffer capture
+  ole32.lib                                - COM & WASAPI Loopback
+  user32.lib, gdi32.lib, winmm.lib         - Win32, GDI, WinMM audio/time

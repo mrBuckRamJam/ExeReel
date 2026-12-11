@@ -1,0 +1,51 @@
+===============================================================================
+  ExeReel v2.0 - Istruzioni di Compilazione (Italiano)
+===============================================================================
+
+CONTENUTO DI QUESTA CARTELLA
+----------------------------
+  ExeReel.cpp          - Applicazione principale 64-bit (UI, Tempo Reale & Offline)
+  ExeReel_hook.cpp     - Sorgente DLL di cattura offline (compilata per x86 e x64)
+  ExeReel_inject32.cpp - Piccolo helper 32-bit per agganciare hook32.dll agli exe x86
+  ExeReel_ipc.h        - Protocollo IPC condiviso
+  ExeReel.rc           - Risorse Win32 per inglobare le DLL dentro ExeReel.exe
+  build.bat            - Script automatico MSVC x86/x64 (crea ..\ExeReel.exe)
+  BUILD_EN.txt         - Istruzioni di compilazione (Inglese)
+  BUILD_IT.txt         - Istruzioni di compilazione (Italiano)
+
+
+PREREQUISITI
+------------
+  - Windows 10 o Windows 11 (64-bit)
+  - Microsoft Visual Studio 2017 / 2019 / 2022 (Community, Pro, Enterprise)
+    OPPURE "Build Tools for Visual Studio" con il carico di lavoro
+    "Sviluppo di applicazioni desktop con C++" (strumenti MSVC x86 e x64)
+    e Windows 10/11 SDK.
+  - Non serve alcuna libreria di terze parti (niente FFmpeg, CMake, vcpkg, ecc.).
+
+
+COMPILAZIONE AUTOMATICA (CONSIGLIATA)
+-------------------------------------
+Fai doppio clic su build.bat oppure eseguilo da Prompt dei Comandi / PowerShell:
+
+  cd build
+  build.bat
+
+Cosa fa build.bat automaticamente:
+  1. Individua Visual Studio / Build Tools tramite vswhere.exe.
+  2. Compila ExeReel_hook.cpp (x86 -> ExeReel_hook32.dll) e
+     ExeReel_inject32.cpp (x86 -> ExeReel_inject32.exe).
+  3. Compila ExeReel_hook.cpp (x64 -> ExeReel_hook64.dll).
+  4. Ingloba i 3 moduli in ExeReel.res tramite rc.exe.
+  5. Compila ExeReel.cpp (x64) con ExeReel.res generando ..\ExeReel.exe.
+  6. Pulisce automaticamente tutti i file intermedi (.obj, .dll, .lib, .exp,
+     .res) lasciando un unico eseguibile autonomo ..\ExeReel.exe.
+
+
+LIBRERIE DI SISTEMA COLLEGATE
+-----------------------------
+  mfplat.lib, mfreadwrite.lib, mfuuid.lib  - Windows Media Foundation (H.264/AAC)
+  d3d11.lib, dxgi.lib                      - DXGI Desktop Duplication e hook D3D11
+  opengl32.lib                             - Cattura backbuffer OpenGL
+  ole32.lib                                - COM e WASAPI Loopback
+  user32.lib, gdi32.lib, winmm.lib         - Win32, GDI, WinMM audio/tempo
