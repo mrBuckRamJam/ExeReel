@@ -159,9 +159,14 @@ static void pause_if_interactive() {
     }
 }
 
-/* --- Target Process Window Tracking (supports F11 fullscreen <-> windowed) --- */
+/* --- Target Process Window Tracking (supports F11 fullscreen <-> windowed & multi-process launchers) --- */
+static HANDLE g_target_job = NULL;
+
 struct WinSearchCtx {
     std::vector<DWORD> pids;
+    const std::vector<HWND> *exclude_hwnds = nullptr;
+    HWND self_console = nullptr;
+    bool fallback_new_window = false;
     HWND best_hwnd = nullptr;
     int64_t best_area = 0;
 };
@@ -171,19 +176,57 @@ static bool pid_in_list(const std::vector<DWORD> &pids, DWORD p) {
     return false;
 }
 
+static bool hwnd_in_list(const std::vector<HWND> &list, HWND h) {
+    for (HWND x : list) if (x == h) return true;
+    return false;
+}
+
+static bool is_shell_window(HWND hwnd) {
+    char cls[64] = {};
+    if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0) {
+        if (strcmp(cls, "Progman") == 0 ||
+            strcmp(cls, "WorkerW") == 0 ||
+            strcmp(cls, "Shell_TrayWnd") == 0 ||
+            strcmp(cls, "Shell_SecondaryTrayWnd") == 0 ||
+            strcmp(cls, "Windows.UI.Core.CoreWindow") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static BOOL CALLBACK snapshot_visible_wins_cb(HWND hwnd, LPARAM lp) {
+    auto *out = (std::vector<HWND> *)lp;
+    if (IsWindowVisible(hwnd)) out->push_back(hwnd);
+    return TRUE;
+}
+
+static std::vector<HWND> snapshot_visible_windows() {
+    std::vector<HWND> res;
+    EnumWindows(snapshot_visible_wins_cb, (LPARAM)&res);
+    return res;
+}
+
 static BOOL CALLBACK enum_target_win_cb(HWND hwnd, LPARAM lp) {
     auto *ctx = (WinSearchCtx *)lp;
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    if (hwnd == ctx->self_console || is_shell_window(hwnd)) return TRUE;
 
     DWORD wpid = 0;
     GetWindowThreadProcessId(hwnd, &wpid);
-    if (!pid_in_list(ctx->pids, wpid)) return TRUE;
+    if (!ctx->fallback_new_window) {
+        if (!pid_in_list(ctx->pids, wpid)) return TRUE;
+    } else {
+        if (wpid == GetCurrentProcessId()) return TRUE;
+        if (ctx->exclude_hwnds && hwnd_in_list(*ctx->exclude_hwnds, hwnd)) return TRUE;
+    }
 
     RECT cr = {};
     if (!GetClientRect(hwnd, &cr)) return TRUE;
     int cw = cr.right - cr.left;
     int ch = cr.bottom - cr.top;
-    if (cw < 32 || ch < 32) return TRUE;
+    int min_dim = ctx->fallback_new_window ? 100 : 32;
+    if (cw < min_dim || ch < min_dim) return TRUE;
 
     int64_t area = (int64_t)cw * (int64_t)ch;
     if (area > ctx->best_area) {
@@ -193,27 +236,61 @@ static BOOL CALLBACK enum_target_win_cb(HWND hwnd, LPARAM lp) {
     return TRUE;
 }
 
-/* Finds the largest visible window belonging to root_pid (or its direct child processes) */
-static HWND find_target_window(DWORD root_pid) {
+/* Finds the largest visible window belonging to root_pid, its Job Object, or any descendant process
+ * (with a fallback to newly spawned visible windows for single-instance browser/launcher handoffs) */
+static HWND find_target_window(DWORD root_pid, const std::vector<HWND> *prelaunch_windows = nullptr) {
     WinSearchCtx ctx;
+    ctx.self_console = GetConsoleWindow();
     ctx.pids.push_back(root_pid);
-    EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
-    if (ctx.best_hwnd) return ctx.best_hwnd;
 
-    /* Fallback for launcher .exes: include child processes spawned by root_pid */
+    /* 1. Include all PIDs currently tracked by the target Job Object (children, grandchildren, etc.) */
+    if (g_target_job) {
+        uint8_t buf[sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + 256 * sizeof(ULONG_PTR)] = {};
+        DWORD ret_len = 0;
+        if (QueryInformationJobObject(g_target_job, JobObjectBasicProcessIdList, buf, sizeof(buf), &ret_len)) {
+            auto *list = (const JOBOBJECT_BASIC_PROCESS_ID_LIST *)buf;
+            for (DWORD i = 0; i < list->NumberOfProcessIdsInList; i++) {
+                DWORD jpid = (DWORD)list->ProcessIdList[i];
+                if (jpid != 0 && !pid_in_list(ctx.pids, jpid))
+                    ctx.pids.push_back(jpid);
+            }
+        }
+    }
+
+    /* 2. Walk the full descendant process tree (handles multi-level launchers like Edge/Chrome/Electron) */
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
+        std::vector<std::pair<DWORD, DWORD>> procs;
         PROCESSENTRY32 pe = {};
         pe.dwSize = sizeof(pe);
         if (Process32First(snap, &pe)) {
             do {
-                if (pe.th32ParentProcessID == root_pid)
-                    ctx.pids.push_back(pe.th32ProcessID);
+                procs.push_back({pe.th32ProcessID, pe.th32ParentProcessID});
             } while (Process32Next(snap, &pe));
         }
         CloseHandle(snap);
-        if (ctx.pids.size() > 1)
-            EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
+
+        bool added = true;
+        while (added) {
+            added = false;
+            for (const auto &pr : procs) {
+                if (pid_in_list(ctx.pids, pr.second) && !pid_in_list(ctx.pids, pr.first)) {
+                    ctx.pids.push_back(pr.first);
+                    added = true;
+                }
+            }
+        }
+    }
+
+    EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
+    if (ctx.best_hwnd) return ctx.best_hwnd;
+
+    /* 3. Fallback for detached/single-instance handoff launchers (e.g. Edge/Chrome reusing a host process):
+     *    pick the largest newly appeared visible window that did not exist before launching the target. */
+    if (prelaunch_windows) {
+        ctx.fallback_new_window = true;
+        ctx.exclude_hwnds = prelaunch_windows;
+        EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
     }
     return ctx.best_hwnd;
 }
@@ -248,11 +325,14 @@ static bool rect_exposes_desktop(int rx, int ry, int rw, int rh) {
         { rx + pad_x,          ry + rh - 1 - pad_y },
         { rx + rw - 1 - pad_x, ry + rh - 1 - pad_y }
     };
-    for (int i = 0; i < 5; i++) {
+    if (point_hits_desktop(pts[0][0], pts[0][1]))
+        return true;
+    int hits = 0;
+    for (int i = 1; i < 5; i++) {
         if (point_hits_desktop(pts[i][0], pts[i][1]))
-            return true;
+            hits++;
     }
-    return false;
+    return hits >= 3;
 }
 
 /* Fast grid check to see if the captured region contains any non-black pixels */
@@ -1117,7 +1197,6 @@ private:
 };
 
 /* --- Ties the target process lifetime to ExeReel: if ExeReel exits or is closed, the target is killed too --- */
-static HANDLE g_target_job = NULL;
 
 static void bind_target_to_job(HANDLE hProcess) {
     if (!g_target_job) {
@@ -1205,6 +1284,9 @@ static bool inject_dll_32(const std::string &inject32_exe, DWORD pid, const std:
     std::string cmd = "\"" + inject32_exe + "\" " + std::to_string(pid) + " \"" + dll_path + "\"";
     std::vector<char> buf(cmd.begin(), cmd.end());
     buf.push_back('\0');
+    std::vector<HWND> prelaunch_windows;
+    if (window_only) prelaunch_windows = snapshot_visible_windows();
+
     STARTUPINFOA si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
@@ -1253,6 +1335,9 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
     if (!target_args.empty()) cmdline += " " + target_args;
     std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back('\0');
+
+    std::vector<HWND> prelaunch_windows;
+    if (window_only) prelaunch_windows = snapshot_visible_windows();
 
     STARTUPINFOA si = {};
     si.cb = sizeof(si);
@@ -1835,6 +1920,9 @@ int main(int argc, char **argv) {
     std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back('\0');
 
+    std::vector<HWND> prelaunch_windows;
+    if (window_only) prelaunch_windows = snapshot_visible_windows();
+
     STARTUPINFOA si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
@@ -1926,7 +2014,7 @@ int main(int argc, char **argv) {
                 if (window_only) {
                     region_ready = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     if (!region_ready) {
-                        target_hwnd = find_target_window(pi.dwProcessId);
+                        target_hwnd = find_target_window(pi.dwProcessId, &prelaunch_windows);
                         region_ready = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     }
                     if (region_ready && rect_exposes_desktop(rx, ry, rw, rh))
@@ -2007,7 +2095,7 @@ int main(int argc, char **argv) {
                     LONG st = 0;
                     bool has_rect = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     if (!has_rect) {
-                        target_hwnd = find_target_window(pi.dwProcessId);
+                        target_hwnd = find_target_window(pi.dwProcessId, &prelaunch_windows);
                         has_rect = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     }
                     if (has_rect) {
