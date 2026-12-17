@@ -722,15 +722,16 @@ public:
 
     bool open(const std::string &path, int w, int h, int fps, int v_bitrate,
               bool enable_audio, UINT32 audio_sr, UINT32 audio_br, bool high_quality_offline = false) {
-        /* Try GPU hardware H.264 encoder first (Intel QSV / NVENC / AMD AMF) */
-        if (open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, true, high_quality_offline)) {
-            using_hw_encoder = true;
+        /* Use built-in Windows Software H.264 encoder first for 100% MP4 playback compatibility
+         * (some GPU MFTs produce unplayable/black streams in Chrome & Windows Media Player). */
+        if (open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, false, high_quality_offline)) {
+            using_hw_encoder = false;
             return true;
         }
-        /* Clean fallback to built-in Windows software H.264 encoder */
+        /* Fallback to GPU hardware H.264 encoder if software MFT is unavailable */
         close_abort();
-        using_hw_encoder = false;
-        return open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, false, high_quality_offline);
+        using_hw_encoder = true;
+        return open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, true, high_quality_offline);
     }
 
 private:
@@ -750,7 +751,7 @@ private:
         MFCreateAttributes(&attrs, 3);
         attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, try_hw ? TRUE : FALSE);
         attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-        attrs->SetUINT32(MF_LOW_LATENCY, high_quality_offline ? FALSE : TRUE);
+        attrs->SetUINT32(MF_LOW_LATENCY, FALSE);
 
         HRESULT hr = MFCreateSinkWriterFromURL(wpath.c_str(), nullptr, attrs, &writer);
         attrs->Release();
@@ -791,10 +792,10 @@ private:
         MFSetAttributeRatio(vin, MF_MT_FRAME_RATE, (UINT32)fps, 1);
         MFSetAttributeRatio(vin, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
-        /* Tune encoder: max quality in Offline Mode, fast low-latency in Real-Time Mode */
+        /* Tune encoder for standard-compliant MP4 playback (clean keyframes every 2s) */
         IMFAttributes *enc_params = nullptr;
         MFCreateAttributes(&enc_params, 2);
-        enc_params->SetUINT32(CODECAPI_AVEncCommonLowLatency, high_quality_offline ? FALSE : TRUE);
+        enc_params->SetUINT32(CODECAPI_AVEncMPVGOPSize, (UINT32)(fps * 2));
         enc_params->SetUINT32(CODECAPI_AVEncCommonQualityVsSpeed, high_quality_offline ? 85 : 35);
         hr = writer->SetInputMediaType(video_stream, vin, enc_params);
         enc_params->Release();
