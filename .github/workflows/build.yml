@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -22,3 +25,28 @@ jobs:
           name: ExeReel-win64
           path: ExeReel.exe
           if-no-files-found: error
+
+      - name: Commit updated ExeReel.exe to repo
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ExeReel.exe
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Update compiled ExeReel.exe [skip ci]"
+            git push
+          }
+
+      - name: Update latest GitHub Release (if one exists)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = gh release list --limit 1 --json tagName --jq '.[0].tagName'
+          if ($tag) {
+            Write-Host "Updating release $tag with new ExeReel.exe..."
+            gh release upload $tag ExeReel.exe --clobber
+          } else {
+            Write-Host "No GitHub Release found; ExeReel.exe updated on main branch."
+          }
