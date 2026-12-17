@@ -1284,9 +1284,6 @@ static bool inject_dll_32(const std::string &inject32_exe, DWORD pid, const std:
     std::string cmd = "\"" + inject32_exe + "\" " + std::to_string(pid) + " \"" + dll_path + "\"";
     std::vector<char> buf(cmd.begin(), cmd.end());
     buf.push_back('\0');
-    std::vector<HWND> prelaunch_windows;
-    if (window_only) prelaunch_windows = snapshot_visible_windows();
-
     STARTUPINFOA si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
@@ -1335,9 +1332,6 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
     if (!target_args.empty()) cmdline += " " + target_args;
     std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back('\0');
-
-    std::vector<HWND> prelaunch_windows;
-    if (window_only) prelaunch_windows = snapshot_visible_windows();
 
     STARTUPINFOA si = {};
     si.cb = sizeof(si);
