@@ -75,7 +75,13 @@ Everything needed to rebuild `ExeReel.exe` from scratch is in the `build\` folde
 - `build\ExeReel_ipc.h` — shared binary IPC protocol.
 - `build\BUILD_EN.txt` / `build\BUILD_IT.txt` — detailed build instructions.
 
-## 6. Credits
+## 6. Code Signing Policy
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Privacy:** ExeReel does not collect, transmit, or store any personal user data.
+- **License:** Released under the [MIT License](LICENSE).
+
+## 7. Credits
 - **Code & Design:** mr.buck / Ram Jam
 
 *Ram Jam - Taste the difference!*
