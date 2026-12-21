@@ -19,6 +19,20 @@ jobs:
         shell: cmd
         run: build\build.bat
 
+      - name: Sign ExeReel.exe via SignPath (when configured)
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ secrets.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'default' }}
+          github-artifact-id: ''
+          input-artifact-path: ExeReel.exe
+          output-artifact-path: ExeReel.exe
+          wait-for-completion: true
+
       - name: Upload ExeReel.exe artifact
         uses: actions/upload-artifact@v4
         with:
