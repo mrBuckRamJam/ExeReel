@@ -159,14 +159,9 @@ static void pause_if_interactive() {
     }
 }
 
-/* --- Target Process Window Tracking (supports F11 fullscreen <-> windowed & multi-process launchers) --- */
-static HANDLE g_target_job = NULL;
-
+/* --- Target Process Window Tracking (supports F11 fullscreen <-> windowed) --- */
 struct WinSearchCtx {
     std::vector<DWORD> pids;
-    const std::vector<HWND> *exclude_hwnds = nullptr;
-    HWND self_console = nullptr;
-    bool fallback_new_window = false;
     HWND best_hwnd = nullptr;
     int64_t best_area = 0;
 };
@@ -176,57 +171,19 @@ static bool pid_in_list(const std::vector<DWORD> &pids, DWORD p) {
     return false;
 }
 
-static bool hwnd_in_list(const std::vector<HWND> &list, HWND h) {
-    for (HWND x : list) if (x == h) return true;
-    return false;
-}
-
-static bool is_shell_window(HWND hwnd) {
-    char cls[64] = {};
-    if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0) {
-        if (strcmp(cls, "Progman") == 0 ||
-            strcmp(cls, "WorkerW") == 0 ||
-            strcmp(cls, "Shell_TrayWnd") == 0 ||
-            strcmp(cls, "Shell_SecondaryTrayWnd") == 0 ||
-            strcmp(cls, "Windows.UI.Core.CoreWindow") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static BOOL CALLBACK snapshot_visible_wins_cb(HWND hwnd, LPARAM lp) {
-    auto *out = (std::vector<HWND> *)lp;
-    if (IsWindowVisible(hwnd)) out->push_back(hwnd);
-    return TRUE;
-}
-
-static std::vector<HWND> snapshot_visible_windows() {
-    std::vector<HWND> res;
-    EnumWindows(snapshot_visible_wins_cb, (LPARAM)&res);
-    return res;
-}
-
 static BOOL CALLBACK enum_target_win_cb(HWND hwnd, LPARAM lp) {
     auto *ctx = (WinSearchCtx *)lp;
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-    if (hwnd == ctx->self_console || is_shell_window(hwnd)) return TRUE;
 
     DWORD wpid = 0;
     GetWindowThreadProcessId(hwnd, &wpid);
-    if (!ctx->fallback_new_window) {
-        if (!pid_in_list(ctx->pids, wpid)) return TRUE;
-    } else {
-        if (wpid == GetCurrentProcessId()) return TRUE;
-        if (ctx->exclude_hwnds && hwnd_in_list(*ctx->exclude_hwnds, hwnd)) return TRUE;
-    }
+    if (!pid_in_list(ctx->pids, wpid)) return TRUE;
 
     RECT cr = {};
     if (!GetClientRect(hwnd, &cr)) return TRUE;
     int cw = cr.right - cr.left;
     int ch = cr.bottom - cr.top;
-    int min_dim = ctx->fallback_new_window ? 100 : 32;
-    if (cw < min_dim || ch < min_dim) return TRUE;
+    if (cw < 32 || ch < 32) return TRUE;
 
     int64_t area = (int64_t)cw * (int64_t)ch;
     if (area > ctx->best_area) {
@@ -236,61 +193,27 @@ static BOOL CALLBACK enum_target_win_cb(HWND hwnd, LPARAM lp) {
     return TRUE;
 }
 
-/* Finds the largest visible window belonging to root_pid, its Job Object, or any descendant process
- * (with a fallback to newly spawned visible windows for single-instance browser/launcher handoffs) */
-static HWND find_target_window(DWORD root_pid, const std::vector<HWND> *prelaunch_windows = nullptr) {
+/* Finds the largest visible window belonging to root_pid (or its direct child processes) */
+static HWND find_target_window(DWORD root_pid) {
     WinSearchCtx ctx;
-    ctx.self_console = GetConsoleWindow();
     ctx.pids.push_back(root_pid);
+    EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
+    if (ctx.best_hwnd) return ctx.best_hwnd;
 
-    /* 1. Include all PIDs currently tracked by the target Job Object (children, grandchildren, etc.) */
-    if (g_target_job) {
-        uint8_t buf[sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + 256 * sizeof(ULONG_PTR)] = {};
-        DWORD ret_len = 0;
-        if (QueryInformationJobObject(g_target_job, JobObjectBasicProcessIdList, buf, sizeof(buf), &ret_len)) {
-            auto *list = (const JOBOBJECT_BASIC_PROCESS_ID_LIST *)buf;
-            for (DWORD i = 0; i < list->NumberOfProcessIdsInList; i++) {
-                DWORD jpid = (DWORD)list->ProcessIdList[i];
-                if (jpid != 0 && !pid_in_list(ctx.pids, jpid))
-                    ctx.pids.push_back(jpid);
-            }
-        }
-    }
-
-    /* 2. Walk the full descendant process tree (handles multi-level launchers like Edge/Chrome/Electron) */
+    /* Fallback for launcher .exes: include child processes spawned by root_pid */
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
-        std::vector<std::pair<DWORD, DWORD>> procs;
         PROCESSENTRY32 pe = {};
         pe.dwSize = sizeof(pe);
         if (Process32First(snap, &pe)) {
             do {
-                procs.push_back({pe.th32ProcessID, pe.th32ParentProcessID});
+                if (pe.th32ParentProcessID == root_pid)
+                    ctx.pids.push_back(pe.th32ProcessID);
             } while (Process32Next(snap, &pe));
         }
         CloseHandle(snap);
-
-        bool added = true;
-        while (added) {
-            added = false;
-            for (const auto &pr : procs) {
-                if (pid_in_list(ctx.pids, pr.second) && !pid_in_list(ctx.pids, pr.first)) {
-                    ctx.pids.push_back(pr.first);
-                    added = true;
-                }
-            }
-        }
-    }
-
-    EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
-    if (ctx.best_hwnd) return ctx.best_hwnd;
-
-    /* 3. Fallback for detached/single-instance handoff launchers (e.g. Edge/Chrome reusing a host process):
-     *    pick the largest newly appeared visible window that did not exist before launching the target. */
-    if (prelaunch_windows) {
-        ctx.fallback_new_window = true;
-        ctx.exclude_hwnds = prelaunch_windows;
-        EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
+        if (ctx.pids.size() > 1)
+            EnumWindows(enum_target_win_cb, (LPARAM)&ctx);
     }
     return ctx.best_hwnd;
 }
@@ -325,14 +248,11 @@ static bool rect_exposes_desktop(int rx, int ry, int rw, int rh) {
         { rx + pad_x,          ry + rh - 1 - pad_y },
         { rx + rw - 1 - pad_x, ry + rh - 1 - pad_y }
     };
-    if (point_hits_desktop(pts[0][0], pts[0][1]))
-        return true;
-    int hits = 0;
-    for (int i = 1; i < 5; i++) {
+    for (int i = 0; i < 5; i++) {
         if (point_hits_desktop(pts[i][0], pts[i][1]))
-            hits++;
+            return true;
     }
-    return hits >= 3;
+    return false;
 }
 
 /* Fast grid check to see if the captured region contains any non-black pixels */
@@ -722,16 +642,15 @@ public:
 
     bool open(const std::string &path, int w, int h, int fps, int v_bitrate,
               bool enable_audio, UINT32 audio_sr, UINT32 audio_br, bool high_quality_offline = false) {
-        /* Use built-in Windows Software H.264 encoder first for 100% MP4 playback compatibility
-         * (some GPU MFTs produce unplayable/black streams in Chrome & Windows Media Player). */
-        if (open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, false, high_quality_offline)) {
-            using_hw_encoder = false;
+        /* Try GPU hardware H.264 encoder first (Intel QSV / NVENC / AMD AMF) */
+        if (open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, true, high_quality_offline)) {
+            using_hw_encoder = true;
             return true;
         }
-        /* Fallback to GPU hardware H.264 encoder if software MFT is unavailable */
+        /* Clean fallback to built-in Windows software H.264 encoder */
         close_abort();
-        using_hw_encoder = true;
-        return open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, true, high_quality_offline);
+        using_hw_encoder = false;
+        return open_internal(path, w, h, fps, v_bitrate, enable_audio, audio_sr, audio_br, false, high_quality_offline);
     }
 
 private:
@@ -751,7 +670,7 @@ private:
         MFCreateAttributes(&attrs, 3);
         attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, try_hw ? TRUE : FALSE);
         attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-        attrs->SetUINT32(MF_LOW_LATENCY, FALSE);
+        attrs->SetUINT32(MF_LOW_LATENCY, high_quality_offline ? FALSE : TRUE);
 
         HRESULT hr = MFCreateSinkWriterFromURL(wpath.c_str(), nullptr, attrs, &writer);
         attrs->Release();
@@ -792,10 +711,10 @@ private:
         MFSetAttributeRatio(vin, MF_MT_FRAME_RATE, (UINT32)fps, 1);
         MFSetAttributeRatio(vin, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
-        /* Tune encoder for standard-compliant MP4 playback (clean keyframes every 2s) */
+        /* Tune encoder: max quality in Offline Mode, fast low-latency in Real-Time Mode */
         IMFAttributes *enc_params = nullptr;
         MFCreateAttributes(&enc_params, 2);
-        enc_params->SetUINT32(CODECAPI_AVEncMPVGOPSize, (UINT32)(fps * 2));
+        enc_params->SetUINT32(CODECAPI_AVEncCommonLowLatency, high_quality_offline ? FALSE : TRUE);
         enc_params->SetUINT32(CODECAPI_AVEncCommonQualityVsSpeed, high_quality_offline ? 85 : 35);
         hr = writer->SetInputMediaType(video_stream, vin, enc_params);
         enc_params->Release();
@@ -1198,6 +1117,7 @@ private:
 };
 
 /* --- Ties the target process lifetime to ExeReel: if ExeReel exits or is closed, the target is killed too --- */
+static HANDLE g_target_job = NULL;
 
 static void bind_target_to_job(HANDLE hProcess) {
     if (!g_target_job) {
@@ -1621,6 +1541,49 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
                 }
                 fflush(stdout);
                 last_print = now;
+
+                /* Live preview snapshot BMP (480px wide) next to output MP4 for web editor preview */
+                if (bgra_topdown && vh.width > 0 && vh.height > 0) {
+                    int sw = 480;
+                    int sh = (int)((double)vh.height * (double)sw / (double)vh.width);
+                    if (sh < 2) sh = 2;
+                    std::string pdir = out_mp4;
+                    size_t sl = pdir.find_last_of("\\/");
+                    std::string bmp_path = (sl != std::string::npos ? pdir.substr(0, sl + 1) : "") + "live_preview.bmp";
+                    FILE* bf = fopen(bmp_path.c_str(), "wb");
+                    if (bf) {
+                        uint32_t row_bytes = (uint32_t)(sw * 3);
+                        uint32_t pad = (4 - (row_bytes % 4)) % 4;
+                        uint32_t img_sz = (row_bytes + pad) * (uint32_t)sh;
+                        uint32_t fsz = 54 + img_sz;
+                        unsigned char hdr[54] = {0};
+                        hdr[0] = 'B'; hdr[1] = 'M';
+                        memcpy(hdr + 2, &fsz, 4);
+                        uint32_t off = 54; memcpy(hdr + 10, &off, 4);
+                        uint32_t bisz = 40; memcpy(hdr + 14, &bisz, 4);
+                        int32_t w32 = sw, h32 = -sh;
+                        memcpy(hdr + 18, &w32, 4);
+                        memcpy(hdr + 22, &h32, 4);
+                        uint16_t pl = 1, bpp = 24;
+                        memcpy(hdr + 26, &pl, 2);
+                        memcpy(hdr + 28, &bpp, 2);
+                        memcpy(hdr + 34, &img_sz, 4);
+                        fwrite(hdr, 1, 54, bf);
+                        std::vector<unsigned char> row(row_bytes + pad, 0);
+                        for (int y = 0; y < sh; y++) {
+                            int sy = (int)((uint64_t)y * vh.height / (uint64_t)sh);
+                            const uint8_t* src_row = bgra_topdown + (size_t)sy * vh.width * 4;
+                            for (int x = 0; x < sw; x++) {
+                                int sx = (int)((uint64_t)x * vh.width / (uint64_t)sw);
+                                row[x * 3 + 0] = src_row[sx * 4 + 0];
+                                row[x * 3 + 1] = src_row[sx * 4 + 1];
+                                row[x * 3 + 2] = src_row[sx * 4 + 2];
+                            }
+                            fwrite(row.data(), 1, row.size(), bf);
+                        }
+                        fclose(bf);
+                    }
+                }
             }
 
             if (cfg.max_frames > 0 && written_frames >= cfg.max_frames)
@@ -1686,8 +1649,80 @@ int main(int argc, char **argv) {
     printf("   (Frame-Exact Offline Capture + Real-Time HW H.264/AAC)          \n");
     printf("===================================================================\n\n");
 
-    /* 1. Target executable */
+    /* Batch CLI mode (--batch): skips all interactive prompts for AI_SisterScene_3D integration */
+    bool batch_mode = false;
     std::string target_exe;
+    std::string target_args;
+    std::string out_mp4;
+    int engine_mode = 1;
+    bool offline_mode = true;
+    bool window_only = true;
+    int stop_mode = 1;
+    double fixed_dur = 0.0;
+    bool kill_on_done = true;
+    int start_delay = 0;
+    int scr_w = GetSystemMetrics(SM_CXSCREEN);
+    int scr_h = GetSystemMetrics(SM_CYSCREEN);
+    int out_w = scr_w & ~1, out_h = scr_h & ~1;
+    int fps = 60;
+    int v_bitrate = 10000000;
+    UINT32 a_bitrate = 192000;
+    bool rec_audio = true;
+    bool skip_black_silent = true;
+    bool fade_out = false;
+    double fade_len = 3.0;
+
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--batch") { batch_mode = true; }
+        else if (a == "--exe" && i + 1 < argc) { target_exe = trim_str(argv[++i]); }
+        else if (a == "--args" && i + 1 < argc) { target_args = argv[++i]; }
+        else if (a == "--out" && i + 1 < argc) { out_mp4 = trim_str(argv[++i]); }
+        else if (a == "--engine" && i + 1 < argc) { engine_mode = atoi(argv[++i]); offline_mode = (engine_mode == 1); }
+        else if (a == "--window-only" && i + 1 < argc) { window_only = (atoi(argv[++i]) != 0); }
+        else if (a == "--stop" && i + 1 < argc) {
+            std::string sm = argv[++i];
+            if (sm == "fixed") stop_mode = 2;
+            else if (sm == "loop") stop_mode = 3;
+            else stop_mode = 1;
+        }
+        else if (a == "--duration" && i + 1 < argc) { fixed_dur = atof(argv[++i]); }
+        else if (a == "--width" && i + 1 < argc) { out_w = (atoi(argv[++i]) & ~1); }
+        else if (a == "--height" && i + 1 < argc) { out_h = (atoi(argv[++i]) & ~1); }
+        else if (a == "--fps" && i + 1 < argc) { fps = atoi(argv[++i]); }
+        else if (a == "--bitrate" && i + 1 < argc) {
+            int mbps = atoi(argv[++i]);
+            if (mbps < 1) mbps = 1;
+            if (mbps > 100) mbps = 100;
+            v_bitrate = mbps * 1000000;
+            a_bitrate = (mbps <= 4) ? 128000 : 192000;
+        }
+        else if (a == "--audio" && i + 1 < argc) { rec_audio = (atoi(argv[++i]) != 0); }
+        else if (a == "--skip-leadin" && i + 1 < argc) { skip_black_silent = (atoi(argv[++i]) != 0); }
+        else if (a == "--fadeout" && i + 1 < argc) { fade_out = (atoi(argv[++i]) != 0); }
+    }
+
+    if (batch_mode) {
+        if (target_exe.empty() || !file_exists(target_exe)) {
+            fprintf(stderr, "ERROR: Target exe not found: %s\n", target_exe.c_str());
+            MFShutdown(); CoUninitialize();
+            return 1;
+        }
+        if (out_mp4.empty()) out_mp4 = stem_of(target_exe) + "_reel.mp4";
+        if (out_w < 320) out_w = scr_w & ~1;
+        if (out_h < 240) out_h = scr_h & ~1;
+        if (fps < 10) fps = 60;
+        if (fps > 240) fps = 240;
+        if (stop_mode == 1) fixed_dur = 0.0;
+        if (fixed_dur < 6.0) fade_out = false;
+        printf("[BATCH] Exe=%s Out=%s Engine=%d %dx%d@%d %dMbps Audio=%d Skip=%d Fade=%d Dur=%.1f\n",
+               target_exe.c_str(), out_mp4.c_str(), engine_mode, out_w, out_h, fps,
+               v_bitrate / 1000000, rec_audio ? 1 : 0, skip_black_silent ? 1 : 0, fade_out ? 1 : 0, fixed_dur);
+        fflush(stdout);
+        goto run_capture_summary;
+    }
+
+    /* 1. Target executable */
     if (argc >= 2 && argv[1][0] != '\0') {
         target_exe = trim_str(argv[1]);
         printf("Target executable: %s\n", target_exe.c_str());
@@ -1707,18 +1742,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::string target_args;
     printf("Optional command-line arguments for the target .exe [none]: ");
     fflush(stdout);
     read_line_str(target_args);
 
     /* 2. Output MP4 filename */
-    std::string def_out = stem_of(target_exe) + "_reel.mp4";
-    std::string out_mp4;
-    printf("\nOutput MP4 filename [%s]: ", def_out.c_str());
-    fflush(stdout);
-    read_line_str(out_mp4);
-    if (out_mp4.empty()) out_mp4 = def_out;
+    {
+        std::string def_out = stem_of(target_exe) + "_reel.mp4";
+        printf("\nOutput MP4 filename [%s]: ", def_out.c_str());
+        fflush(stdout);
+        read_line_str(out_mp4);
+        if (out_mp4.empty()) out_mp4 = def_out;
+    }
     {
         size_t d = out_mp4.find_last_of('.');
         size_t s = out_mp4.find_last_of("\\/");
@@ -1739,11 +1774,11 @@ int main(int argc, char **argv) {
     printf("\nCapture engine:\n");
     printf("  1) Frame-Exact Offline Capture (virtual clock -> locked 60 FPS even on slow GPUs; OpenGL/D3D11) [Best Quality]\n");
     printf("  2) Real-Time Capture (DXGI + WASAPI Loopback + GPU H.264 -> works with any game/engine)\n");
-    int engine_mode = ask_choice("Choice", 1, 2, 1);
-    bool offline_mode = (engine_mode == 1);
+    engine_mode = ask_choice("Choice", 1, 2, 1);
+    offline_mode = (engine_mode == 1);
 
     /* 3b. Capture source (Real-Time mode only; Offline mode captures GPU framebuffer directly) */
-    bool window_only = true;
+    window_only = true;
     if (!offline_mode) {
         printf("\nCapture source:\n");
         printf("  1) Target application window only (auto-tracks F11 fullscreen/windowed, hides desktop) [Recommended]\n");
@@ -1757,10 +1792,10 @@ int main(int argc, char **argv) {
     printf("  1) Until target .exe closes (automatic + manual F9 stop) [Recommended]\n");
     printf("  2) Fixed duration (seconds)\n");
     printf("  3) Timed loop (single cycle duration x number of loops)\n");
-    int stop_mode = ask_choice("Choice", 1, 3, 1);
+    stop_mode = ask_choice("Choice", 1, 3, 1);
 
-    double fixed_dur = 0.0;
-    bool kill_on_done = true;
+    fixed_dur = 0.0;
+    kill_on_done = true;
     if (stop_mode == 2) {
         int sec = ask_choice("  Recording duration in seconds (3-7200)", 3, 7200, 60);
         fixed_dur = (double)sec;
@@ -1772,14 +1807,12 @@ int main(int argc, char **argv) {
         kill_on_done = ask_yes_no("  Automatically close the target .exe when finished?", true);
     }
 
-    int start_delay = 0;
+    start_delay = 0;
     if (!offline_mode) {
         start_delay = ask_choice("\nStartup delay before recording starts (seconds, 0-30)", 0, 30, 0);
     }
 
     /* 4. Output resolution */
-    int scr_w = GetSystemMetrics(SM_CXSCREEN);
-    int scr_h = GetSystemMetrics(SM_CYSCREEN);
     printf("\nOutput video resolution (current monitor: %dx%d):\n", scr_w, scr_h);
     printf("  1) Native screen resolution (%dx%d) [Recommended]\n", scr_w, scr_h);
     printf("  2) 3840x2160 (4K UHD 16:9 - high-end GPUs / YouTube 4K)\n");
@@ -1788,16 +1821,18 @@ int main(int argc, char **argv) {
     printf("  5) 1280x720  (HD 16:9 - fast / lightweight)\n");
     printf("  6) 960x540   (qHD 16:9 - compact)\n");
     printf("  7) Custom resolution (any width x height)\n");
-    int res_c = ask_choice("Choice", 1, 7, 1);
-    int out_w = scr_w & ~1, out_h = scr_h & ~1;
-    if (res_c == 2)      { out_w = 3840; out_h = 2160; }
-    else if (res_c == 3) { out_w = 2560; out_h = 1440; }
-    else if (res_c == 4) { out_w = 1920; out_h = 1080; }
-    else if (res_c == 5) { out_w = 1280; out_h = 720;  }
-    else if (res_c == 6) { out_w = 960;  out_h = 540;  }
-    else if (res_c == 7) {
-        out_w = ask_choice("  Width (px, 320-7680)", 320, 7680, 1920) & ~1;
-        out_h = ask_choice("  Height (px, 240-4320)", 240, 4320, 1080) & ~1;
+    {
+        int res_c = ask_choice("Choice", 1, 7, 1);
+        out_w = scr_w & ~1; out_h = scr_h & ~1;
+        if (res_c == 2)      { out_w = 3840; out_h = 2160; }
+        else if (res_c == 3) { out_w = 2560; out_h = 1440; }
+        else if (res_c == 4) { out_w = 1920; out_h = 1080; }
+        else if (res_c == 5) { out_w = 1280; out_h = 720;  }
+        else if (res_c == 6) { out_w = 960;  out_h = 540;  }
+        else if (res_c == 7) {
+            out_w = ask_choice("  Width (px, 320-7680)", 320, 7680, 1920) & ~1;
+            out_h = ask_choice("  Height (px, 240-4320)", 240, 4320, 1080) & ~1;
+        }
     }
 
     /* 5. Framerate */
@@ -1807,12 +1842,14 @@ int main(int argc, char **argv) {
     printf("  3) 30 FPS%s\n", offline_mode ? " (2x faster offline render)" : " (lighter on older GPUs)");
     printf("  4) 24 FPS (cinematic)\n");
     printf("  5) Custom FPS (10-240)\n");
-    int fps_c = ask_choice("Choice", 1, 5, 1);
-    int fps = 60;
-    if (fps_c == 2)      fps = 120;
-    else if (fps_c == 3) fps = 30;
-    else if (fps_c == 4) fps = 24;
-    else if (fps_c == 5) fps = ask_choice("  Custom FPS (10-240)", 10, 240, 60);
+    {
+        int fps_c = ask_choice("Choice", 1, 5, 1);
+        fps = 60;
+        if (fps_c == 2)      fps = 120;
+        else if (fps_c == 3) fps = 30;
+        else if (fps_c == 4) fps = 24;
+        else if (fps_c == 5) fps = ask_choice("  Custom FPS (10-240)", 10, 240, 60);
+    }
 
     /* 6. Video quality / bitrate */
     printf("\nVideo quality (H.264):\n");
@@ -1821,30 +1858,32 @@ int main(int argc, char **argv) {
     printf("  3) YouTube Balanced (10 Mbps, AAC 192 kbps) [Recommended]\n");
     printf("  4) Compact / Sharing (4 Mbps, AAC 128 kbps)\n");
     printf("  5) Custom bitrate (1-100 Mbps)\n");
-    int q_c = ask_choice("Choice", 1, 5, (out_w >= 3840) ? 1 : (out_w >= 2560 ? 2 : 3));
-    int v_bitrate = 10000000;
-    UINT32 a_bitrate = 192000;
-    if (q_c == 1)      { v_bitrate = 45000000; a_bitrate = 192000; }
-    else if (q_c == 2) { v_bitrate = 20000000; a_bitrate = 192000; }
-    else if (q_c == 3) { v_bitrate = 10000000; a_bitrate = 192000; }
-    else if (q_c == 4) { v_bitrate = 4000000;  a_bitrate = 128000; }
-    else if (q_c == 5) {
-        int mbps = ask_choice("  Bitrate in Mbps (1-100)", 1, 100, 16);
-        v_bitrate = mbps * 1000000;
-        a_bitrate = (mbps <= 4) ? 128000 : 192000;
+    {
+        int q_c = ask_choice("Choice", 1, 5, (out_w >= 3840) ? 1 : (out_w >= 2560 ? 2 : 3));
+        v_bitrate = 10000000;
+        a_bitrate = 192000;
+        if (q_c == 1)      { v_bitrate = 45000000; a_bitrate = 192000; }
+        else if (q_c == 2) { v_bitrate = 20000000; a_bitrate = 192000; }
+        else if (q_c == 3) { v_bitrate = 10000000; a_bitrate = 192000; }
+        else if (q_c == 4) { v_bitrate = 4000000;  a_bitrate = 128000; }
+        else if (q_c == 5) {
+            int mbps = ask_choice("  Bitrate in Mbps (1-100)", 1, 100, 16);
+            v_bitrate = mbps * 1000000;
+            a_bitrate = (mbps <= 4) ? 128000 : 192000;
+        }
     }
 
     /* 7. Audio, Smart black/silent skip & Fade-out */
     printf("\n");
-    bool rec_audio = ask_yes_no(offline_mode ? "Record audio (exact WinMM waveOut capture)?"
-                                             : "Record system audio (WASAPI Loopback)?", true);
-    bool skip_black_silent = ask_yes_no("Skip initial black & silent loading frames before starting?", true);
-    bool fade_out = false;
-    double fade_len = 3.0;
+    rec_audio = ask_yes_no(offline_mode ? "Record audio (exact WinMM waveOut capture)?"
+                                        : "Record system audio (WASAPI Loopback)?", true);
+    skip_black_silent = ask_yes_no("Skip initial black & silent loading frames before starting?", true);
+    fade_out = false;
     if (fixed_dur >= 6.0) {
         fade_out = ask_yes_no("Apply final fade-out (last 3s video + audio)?", true);
     }
 
+run_capture_summary:
     printf("\n-------------------------------------------------------------------\n");
     printf(" Summary:\n");
     printf("   Target      : %s %s\n", target_exe.c_str(), target_args.c_str());
@@ -1862,7 +1901,7 @@ int main(int argc, char **argv) {
         printf("   Duration    : Until target .exe exits (or F9 pressed)\n");
     printf("-------------------------------------------------------------------\n");
 
-    if (!ask_yes_no("Launch target executable and start recording?", true)) {
+    if (!batch_mode && !ask_yes_no("Launch target executable and start recording?", true)) {
         printf("Cancelled.\n");
         pause_if_interactive();
         MFShutdown(); CoUninitialize();
@@ -1914,9 +1953,6 @@ int main(int argc, char **argv) {
     if (!target_args.empty()) cmdline += " " + target_args;
     std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back('\0');
-
-    std::vector<HWND> prelaunch_windows;
-    if (window_only) prelaunch_windows = snapshot_visible_windows();
 
     STARTUPINFOA si = {};
     si.cb = sizeof(si);
@@ -2009,7 +2045,7 @@ int main(int argc, char **argv) {
                 if (window_only) {
                     region_ready = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     if (!region_ready) {
-                        target_hwnd = find_target_window(pi.dwProcessId, &prelaunch_windows);
+                        target_hwnd = find_target_window(pi.dwProcessId);
                         region_ready = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     }
                     if (region_ready && rect_exposes_desktop(rx, ry, rw, rh))
@@ -2090,7 +2126,7 @@ int main(int argc, char **argv) {
                     LONG st = 0;
                     bool has_rect = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     if (!has_rect) {
-                        target_hwnd = find_target_window(pi.dwProcessId, &prelaunch_windows);
+                        target_hwnd = find_target_window(pi.dwProcessId);
                         has_rect = get_window_client_rect_clamped(target_hwnd, screen.src_w, screen.src_h, rx, ry, rw, rh, st);
                     }
                     if (has_rect) {
@@ -2194,6 +2230,6 @@ int main(int argc, char **argv) {
     timeEndPeriod(1);
     MFShutdown();
     CoUninitialize();
-    pause_if_interactive();
+    if (!batch_mode) pause_if_interactive();
     return ok_final ? 0 : 1;
 }
