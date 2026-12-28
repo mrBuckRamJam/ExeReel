@@ -1218,11 +1218,69 @@ static bool inject_dll_32(const std::string &inject32_exe, DWORD pid, const std:
     return (rc == 0);
 }
 
+static void write_live_preview_bmp(const std::string &out_mp4, const uint8_t *bgra,
+                                   int sw, int sh, int rx, int ry, int rw, int rh) {
+    if (!bgra || sw <= 0 || sh <= 0 || rw <= 1 || rh <= 1) return;
+    if (rx < 0) rx = 0;
+    if (ry < 0) ry = 0;
+    if (rx + rw > sw) rw = sw - rx;
+    if (ry + rh > sh) rh = sh - ry;
+    if (rw <= 1 || rh <= 1) return;
+
+    int dw = 480;
+    int dh = (int)((double)rh * (double)dw / (double)rw);
+    if (dh < 2) dh = 2;
+
+    size_t sl = out_mp4.find_last_of("\\/");
+    std::string dir = (sl != std::string::npos) ? out_mp4.substr(0, sl + 1) : "";
+    std::string bmp_path = dir + "live_preview.bmp";
+    std::string tmp_path = dir + "live_preview.bmp.tmp";
+
+    FILE *bf = fopen(tmp_path.c_str(), "wb");
+    if (!bf) return;
+
+    uint32_t row_bytes = (uint32_t)(dw * 3);
+    uint32_t pad = (4 - (row_bytes % 4)) % 4;
+    uint32_t img_sz = (row_bytes + pad) * (uint32_t)dh;
+    uint32_t fsz = 54 + img_sz;
+    unsigned char hdr[54] = {0};
+    hdr[0] = 'B'; hdr[1] = 'M';
+    memcpy(hdr + 2, &fsz, 4);
+    uint32_t off = 54; memcpy(hdr + 10, &off, 4);
+    uint32_t bisz = 40; memcpy(hdr + 14, &bisz, 4);
+    int32_t w32 = dw, h32 = -dh;
+    memcpy(hdr + 18, &w32, 4);
+    memcpy(hdr + 22, &h32, 4);
+    uint16_t pl = 1, bpp = 24;
+    memcpy(hdr + 26, &pl, 2);
+    memcpy(hdr + 28, &bpp, 2);
+    memcpy(hdr + 34, &img_sz, 4);
+    fwrite(hdr, 1, 54, bf);
+
+    std::vector<unsigned char> row(row_bytes + pad, 0);
+    for (int y = 0; y < dh; y++) {
+        int sy = ry + (int)((uint64_t)y * (uint64_t)rh / (uint64_t)dh);
+        if (sy >= sh) sy = sh - 1;
+        const uint8_t *src_row = bgra + (size_t)sy * (size_t)sw * 4;
+        for (int x = 0; x < dw; x++) {
+            int sx = rx + (int)((uint64_t)x * (uint64_t)rw / (uint64_t)dw);
+            if (sx >= sw) sx = sw - 1;
+            row[x * 3 + 0] = src_row[sx * 4 + 0];
+            row[x * 3 + 1] = src_row[sx * 4 + 1];
+            row[x * 3 + 2] = src_row[sx * 4 + 2];
+        }
+        fwrite(row.data(), 1, row.size(), bf);
+    }
+    fclose(bf);
+    MoveFileExA(tmp_path.c_str(), bmp_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 static int run_offline_capture(const std::string &target_exe, const std::string &target_args,
                                const std::string &out_mp4, int out_w, int out_h, int fps,
                                int v_bitrate, UINT32 a_bitrate, bool rec_audio,
                                bool skip_black_silent, double fixed_dur, bool kill_on_done,
-                               bool fade_out, double fade_len, bool force_res) {
+                               bool fade_out, double fade_len, bool force_res,
+                               double expected_dur = 0.0) {
     int bits = detect_pe_bits(target_exe);
     if (bits != 32 && bits != 64) {
         fprintf(stderr, "ERROR: Unsupported or invalid PE executable: %s\n", target_exe.c_str());
@@ -1393,6 +1451,8 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
         }
     };
 
+    bool printed_audio_msg = false;
+
     while (!g_stop_requested.load()) {
         if (GetAsyncKeyState(VK_F9) & 0x8000) {
             printf("\nManual stop requested (F9)...\n");
@@ -1445,10 +1505,13 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
                     memset(dst, 0, nframes * 4);
                 }
             }
-            printf("\nCaptured exact WinMM audio buffer (%.2fs%s).\n",
-                   (double)(audio_pcm.size() / 2) / (double)afmt.sample_rate,
-                   audio_looped ? ", looped" : "");
-            fflush(stdout);
+            if (!printed_audio_msg) {
+                printf("\nCaptured exact WinMM audio buffer (%.2fs%s).\n",
+                       (double)(audio_pcm.size() / 2) / (double)afmt.sample_rate,
+                       audio_looped ? ", looped" : "");
+                fflush(stdout);
+                printed_audio_msg = true;
+            }
         } else if (pkt.type == MSG_VIDEO_FRAME && pkt.payload_bytes >= sizeof(ExeReelVideoHeader)) {
             ExeReelVideoHeader vh = {};
             if (!pipe_read_all(hPipe, &vh, sizeof(vh))) break;
@@ -1512,10 +1575,15 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
 
                 uint64_t total_est = cfg.max_frames;
                 bool is_est = false;
-                if (total_est == 0 && !audio_looped && !audio_pcm.empty() && afmt.sample_rate > 0) {
+                if (total_est == 0 && expected_dur > 0.5) {
+                    total_est = (uint64_t)std::llround(expected_dur * (double)fps);
+                    is_est = false;
+                } else if (total_est == 0 && !audio_looped && !audio_pcm.empty() && afmt.sample_rate > 0) {
                     double asec = (double)(audio_pcm.size() / 2) / (double)afmt.sample_rate;
-                    total_est = (uint64_t)std::llround(asec * (double)fps);
-                    is_est = true;
+                    if (asec > cur_sec + 5.0) {
+                        total_est = (uint64_t)std::llround(asec * (double)fps);
+                        is_est = true;
+                    }
                 }
 
                 const int BAR_W = 24;
@@ -1528,7 +1596,7 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
                     bar[BAR_W] = '\0';
                     double eta_s = (rfps > 0.05 && total_est > written_frames)
                                    ? ((double)(total_est - written_frames) / rfps) : 0.0;
-                    printf("\r  [%s] %5.1f%% | %llu/%s%llu | %.1fs | %.1f fps | ETA %.1fm   ",
+                    printf("\r  [%s] %5.1f%% | %llu/%s%llu | %.1fs | %.1f fps | ETA %.1f min   ",
                            bar, frac * 100.0,
                            (unsigned long long)written_frames, is_est ? "~" : "", (unsigned long long)total_est,
                            cur_sec, rfps, eta_s / 60.0);
@@ -1543,47 +1611,7 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
                 last_print = now;
 
                 /* Live preview snapshot BMP (480px wide) next to output MP4 for web editor preview */
-                if (bgra_topdown && vh.width > 0 && vh.height > 0) {
-                    int sw = 480;
-                    int sh = (int)((double)vh.height * (double)sw / (double)vh.width);
-                    if (sh < 2) sh = 2;
-                    std::string pdir = out_mp4;
-                    size_t sl = pdir.find_last_of("\\/");
-                    std::string bmp_path = (sl != std::string::npos ? pdir.substr(0, sl + 1) : "") + "live_preview.bmp";
-                    FILE* bf = fopen(bmp_path.c_str(), "wb");
-                    if (bf) {
-                        uint32_t row_bytes = (uint32_t)(sw * 3);
-                        uint32_t pad = (4 - (row_bytes % 4)) % 4;
-                        uint32_t img_sz = (row_bytes + pad) * (uint32_t)sh;
-                        uint32_t fsz = 54 + img_sz;
-                        unsigned char hdr[54] = {0};
-                        hdr[0] = 'B'; hdr[1] = 'M';
-                        memcpy(hdr + 2, &fsz, 4);
-                        uint32_t off = 54; memcpy(hdr + 10, &off, 4);
-                        uint32_t bisz = 40; memcpy(hdr + 14, &bisz, 4);
-                        int32_t w32 = sw, h32 = -sh;
-                        memcpy(hdr + 18, &w32, 4);
-                        memcpy(hdr + 22, &h32, 4);
-                        uint16_t pl = 1, bpp = 24;
-                        memcpy(hdr + 26, &pl, 2);
-                        memcpy(hdr + 28, &bpp, 2);
-                        memcpy(hdr + 34, &img_sz, 4);
-                        fwrite(hdr, 1, 54, bf);
-                        std::vector<unsigned char> row(row_bytes + pad, 0);
-                        for (int y = 0; y < sh; y++) {
-                            int sy = (int)((uint64_t)y * vh.height / (uint64_t)sh);
-                            const uint8_t* src_row = bgra_topdown + (size_t)sy * vh.width * 4;
-                            for (int x = 0; x < sw; x++) {
-                                int sx = (int)((uint64_t)x * vh.width / (uint64_t)sw);
-                                row[x * 3 + 0] = src_row[sx * 4 + 0];
-                                row[x * 3 + 1] = src_row[sx * 4 + 1];
-                                row[x * 3 + 2] = src_row[sx * 4 + 2];
-                            }
-                            fwrite(row.data(), 1, row.size(), bf);
-                        }
-                        fclose(bf);
-                    }
-                }
+                write_live_preview_bmp(out_mp4, bgra_topdown, (int)vh.width, (int)vh.height, 0, 0, (int)vh.width, (int)vh.height);
             }
 
             if (cfg.max_frames > 0 && written_frames >= cfg.max_frames)
@@ -1609,6 +1637,7 @@ static int run_offline_capture(const std::string &target_exe, const std::string 
     if (writer_open && written_frames > 0) {
         flush_audio_up_to((double)written_frames / (double)fps);
         printf("\nFinalizing MP4...\n");
+    fflush(stdout);
         bool ok_final = writer.close();
         if (ok_final) {
             WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -1659,6 +1688,7 @@ int main(int argc, char **argv) {
     bool window_only = true;
     int stop_mode = 1;
     double fixed_dur = 0.0;
+    double expected_dur = 0.0;
     bool kill_on_done = true;
     int start_delay = 0;
     int scr_w = GetSystemMetrics(SM_CXSCREEN);
@@ -1687,6 +1717,7 @@ int main(int argc, char **argv) {
             else stop_mode = 1;
         }
         else if (a == "--duration" && i + 1 < argc) { fixed_dur = atof(argv[++i]); }
+        else if (a == "--expected-duration" && i + 1 < argc) { expected_dur = atof(argv[++i]); }
         else if (a == "--width" && i + 1 < argc) { out_w = (atoi(argv[++i]) & ~1); }
         else if (a == "--height" && i + 1 < argc) { out_h = (atoi(argv[++i]) & ~1); }
         else if (a == "--fps" && i + 1 < argc) { fps = atoi(argv[++i]); }
@@ -1912,11 +1943,12 @@ run_capture_summary:
         bool force_res = (out_w != (scr_w & ~1) || out_h != (scr_h & ~1));
         int rc = run_offline_capture(target_exe, target_args, out_mp4, out_w, out_h, fps,
                                      v_bitrate, a_bitrate, rec_audio, skip_black_silent,
-                                     fixed_dur, kill_on_done, fade_out, fade_len, force_res);
+                                     fixed_dur, kill_on_done, fade_out, fade_len, force_res,
+                                     expected_dur);
         timeEndPeriod(1);
         MFShutdown();
         CoUninitialize();
-        pause_if_interactive();
+        if (!batch_mode) pause_if_interactive();
         return rc;
     }
 
@@ -2173,6 +2205,12 @@ run_capture_summary:
                            elapsed, (unsigned long long)enc, cur_fps);
             }
             fflush(stdout);
+            if (src_ptr) {
+                if (window_only && prev_rw > 0 && prev_rh > 0)
+                    write_live_preview_bmp(out_mp4, src_ptr, screen.src_w, screen.src_h, prev_rx, prev_ry, prev_rw, prev_rh);
+                else
+                    write_live_preview_bmp(out_mp4, src_ptr, screen.src_w, screen.src_h, 0, 0, screen.src_w, screen.src_h);
+            }
             last_print = elapsed;
         }
 
@@ -2206,6 +2244,7 @@ run_capture_summary:
     uint64_t total_frames = vqueue.encoded_frames.load();
     uint64_t dropped = vqueue.dropped_frames.load();
     printf("\nFinalizing MP4...\n");
+    fflush(stdout);
     bool ok_final = writer.close();
 
     if (ok_final && total_frames > 0) {

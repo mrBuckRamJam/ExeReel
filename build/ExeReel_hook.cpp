@@ -43,6 +43,11 @@ static DWORD g_tick_base = 1000;
 static ExeReelAudioFormat g_afmt = {44100, 2, 16, 0, 4};
 static bool g_have_audio_fmt = false;
 static const HWAVEOUT DUMMY_WAVEOUT = (HWAVEOUT)(uintptr_t)0x00001337u;
+static DWORD_PTR g_wo_cb = 0;
+static DWORD_PTR g_wo_inst = 0;
+static DWORD g_wo_fdw = 0;
+static std::atomic<uint64_t> g_audio_bytes_written{0};
+static std::atomic<bool> g_wo_stopping{false};
 
 static std::vector<uint8_t> g_gl_buf;
 static ID3D11Texture2D *g_d3d_staging = nullptr;
@@ -312,8 +317,21 @@ static ULONGLONG WINAPI hook_GetTickCount64(void) {
 static BOOL WINAPI hook_QueryPerformanceCounter(LARGE_INTEGER *lpPerformanceCount) {
     if (!use_virtual_clock() && orig_QPC) return orig_QPC(lpPerformanceCount);
     if (lpPerformanceCount) {
+        static thread_local uint64_t tl_qpc_frame = UINT64_MAX;
+        static thread_local uint32_t tl_qpc_polls = 0;
+        uint64_t cur_frame = g_frame_index.load(std::memory_order_relaxed);
+        if (cur_frame != tl_qpc_frame) {
+            tl_qpc_frame = cur_frame;
+            tl_qpc_polls = 0;
+        } else {
+            tl_qpc_polls++;
+        }
+        LONGLONG extra = 0;
+        if (tl_qpc_polls >= 4) {
+            extra = (LONGLONG)(tl_qpc_polls - 3) * (g_qpc_freq.QuadPart / 10000);
+        }
         lpPerformanceCount->QuadPart = g_qpc_base.QuadPart +
-            (LONGLONG)(get_virtual_sec() * (double)g_qpc_freq.QuadPart);
+            (LONGLONG)(get_virtual_sec() * (double)g_qpc_freq.QuadPart) + extra;
     }
     return TRUE;
 }
@@ -413,9 +431,29 @@ static LONG WINAPI hook_ChangeDisplaySettingsW(DEVMODEW *lpDevMode, DWORD dwFlag
 }
 
 /* --- Hooked WinMM WaveOut Audio APIs --- */
+static void notify_waveout_done(LPWAVEHDR pwh) {
+    DWORD cb_type = g_wo_fdw & CALLBACK_TYPEMASK;
+    if (!g_wo_cb) return;
+    if (cb_type == CALLBACK_EVENT) {
+        SetEvent((HANDLE)g_wo_cb);
+    } else if (cb_type == CALLBACK_FUNCTION) {
+        typedef void (CALLBACK *PFN_WO_CB)(HWAVEOUT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
+        ((PFN_WO_CB)g_wo_cb)(DUMMY_WAVEOUT, WOM_DONE, g_wo_inst, (DWORD_PTR)pwh, 0);
+    } else if (cb_type == CALLBACK_WINDOW) {
+        PostMessageA((HWND)g_wo_cb, MM_WOM_DONE, (WPARAM)DUMMY_WAVEOUT, (LPARAM)pwh);
+    } else if (cb_type == CALLBACK_THREAD) {
+        PostThreadMessageA((DWORD)g_wo_cb, MM_WOM_DONE, (WPARAM)DUMMY_WAVEOUT, (LPARAM)pwh);
+    }
+}
+
 static MMRESULT WINAPI hook_waveOutOpen(LPHWAVEOUT phwo, UINT /*uDeviceID*/, LPCWAVEFORMATEX pwfx,
-                                        DWORD_PTR /*dwCallback*/, DWORD_PTR /*dwInstance*/, DWORD /*fdwOpen*/) {
+                                        DWORD_PTR dwCallback, DWORD_PTR dwInstance, DWORD fdwOpen) {
     if (phwo) *phwo = DUMMY_WAVEOUT;
+    g_wo_cb = dwCallback;
+    g_wo_inst = dwInstance;
+    g_wo_fdw = fdwOpen;
+    g_audio_bytes_written.store(0, std::memory_order_relaxed);
+    g_wo_stopping.store(false, std::memory_order_relaxed);
     if (pwfx && g_cfg.capture_audio) {
         EnterCriticalSection(&g_cs);
         g_afmt.sample_rate = pwfx->nSamplesPerSec;
@@ -433,6 +471,14 @@ static MMRESULT WINAPI hook_waveOutOpen(LPHWAVEOUT phwo, UINT /*uDeviceID*/, LPC
         pipe_write_all(&g_afmt, sizeof(g_afmt));
         LeaveCriticalSection(&g_cs);
     }
+    if ((fdwOpen & CALLBACK_TYPEMASK) == CALLBACK_FUNCTION && dwCallback) {
+        typedef void (CALLBACK *PFN_WO_CB)(HWAVEOUT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
+        ((PFN_WO_CB)dwCallback)(DUMMY_WAVEOUT, WOM_OPEN, dwInstance, 0, 0);
+    } else if ((fdwOpen & CALLBACK_TYPEMASK) == CALLBACK_WINDOW && dwCallback) {
+        PostMessageA((HWND)dwCallback, MM_WOM_OPEN, (WPARAM)DUMMY_WAVEOUT, 0);
+    } else if ((fdwOpen & CALLBACK_TYPEMASK) == CALLBACK_THREAD && dwCallback) {
+        PostThreadMessageA((DWORD)dwCallback, MM_WOM_OPEN, (WPARAM)DUMMY_WAVEOUT, 0);
+    }
     return MMSYSERR_NOERROR;
 }
 
@@ -447,22 +493,46 @@ static MMRESULT WINAPI hook_waveOutUnprepareHeader(HWAVEOUT, LPWAVEHDR pwh, UINT
 }
 
 static MMRESULT WINAPI hook_waveOutWrite(HWAVEOUT, LPWAVEHDR pwh, UINT) {
-    if (pwh && pwh->lpData && pwh->dwBufferLength > 0 && g_cfg.capture_audio) {
-        EnterCriticalSection(&g_cs);
-        ExeReelPacketHeader pkt;
-        pkt.magic = EXEREEL_IPC_MAGIC;
-        pkt.type = MSG_AUDIO_DATA;
-        pkt.payload_bytes = (uint32_t)sizeof(ExeReelAudioChunk) + pwh->dwBufferLength;
+    if (pwh && pwh->lpData && pwh->dwBufferLength > 0) {
+        if (g_cfg.capture_audio) {
+            EnterCriticalSection(&g_cs);
+            ExeReelPacketHeader pkt;
+            pkt.magic = EXEREEL_IPC_MAGIC;
+            pkt.type = MSG_AUDIO_DATA;
+            pkt.payload_bytes = (uint32_t)sizeof(ExeReelAudioChunk) + pwh->dwBufferLength;
 
-        ExeReelAudioChunk ch;
-        ch.flags = pwh->dwFlags;
-        ch.loops = pwh->dwLoops;
-        ch.data_bytes = pwh->dwBufferLength;
+            ExeReelAudioChunk ch;
+            ch.flags = pwh->dwFlags;
+            ch.loops = pwh->dwLoops;
+            ch.data_bytes = pwh->dwBufferLength;
 
-        pipe_write_all(&pkt, sizeof(pkt));
-        pipe_write_all(&ch, sizeof(ch));
-        pipe_write_all(pwh->lpData, pwh->dwBufferLength);
-        LeaveCriticalSection(&g_cs);
+            pipe_write_all(&pkt, sizeof(pkt));
+            pipe_write_all(&ch, sizeof(ch));
+            pipe_write_all(pwh->lpData, pwh->dwBufferLength);
+            LeaveCriticalSection(&g_cs);
+        }
+
+        uint64_t total_bytes = g_audio_bytes_written.fetch_add(pwh->dwBufferLength, std::memory_order_relaxed) + pwh->dwBufferLength;
+        pwh->dwFlags &= ~WHDR_INQUEUE;
+        pwh->dwFlags |= WHDR_DONE;
+
+        double bytes_per_sec = (double)g_afmt.sample_rate * (double)(g_afmt.block_align ? g_afmt.block_align : 4);
+        double audio_sec = (bytes_per_sec > 0.0) ? ((double)total_bytes / bytes_per_sec) : 0.0;
+        uint64_t last_f = g_frame_index.load(std::memory_order_relaxed);
+        uint32_t stall_ms = 0;
+        while (g_active.load() && !g_wo_stopping.load(std::memory_order_relaxed) && audio_sec > get_virtual_sec() + 0.12) {
+            if (orig_Sleep) orig_Sleep(2);
+            else SwitchToThread();
+            uint64_t cur_f = g_frame_index.load(std::memory_order_relaxed);
+            if (cur_f != last_f) {
+                last_f = cur_f;
+                stall_ms = 0;
+            } else {
+                stall_ms += 2;
+                if (stall_ms >= 500) break;
+            }
+        }
+        notify_waveout_done(pwh);
     }
     return MMSYSERR_NOERROR;
 }
@@ -482,8 +552,19 @@ static MMRESULT WINAPI hook_waveOutGetPosition(HWAVEOUT, LPMMTIME pmmt, UINT) {
     return MMSYSERR_NOERROR;
 }
 
-static MMRESULT WINAPI hook_waveOutReset(HWAVEOUT) { return MMSYSERR_NOERROR; }
-static MMRESULT WINAPI hook_waveOutClose(HWAVEOUT) { return MMSYSERR_NOERROR; }
+static MMRESULT WINAPI hook_waveOutReset(HWAVEOUT) {
+    g_wo_stopping.store(true, std::memory_order_relaxed);
+    if ((g_wo_fdw & CALLBACK_TYPEMASK) == CALLBACK_EVENT && g_wo_cb)
+        SetEvent((HANDLE)g_wo_cb);
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT WINAPI hook_waveOutClose(HWAVEOUT) {
+    g_wo_stopping.store(true, std::memory_order_relaxed);
+    if ((g_wo_fdw & CALLBACK_TYPEMASK) == CALLBACK_EVENT && g_wo_cb)
+        SetEvent((HANDLE)g_wo_cb);
+    return MMSYSERR_NOERROR;
+}
 
 /* --- Hooked OpenGL SwapBuffers --- */
 typedef BOOL (WINAPI *PFN_SwapBuffers)(HDC);
